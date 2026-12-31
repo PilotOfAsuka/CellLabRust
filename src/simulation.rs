@@ -1,3 +1,4 @@
+use crate::ecology::Diet;
 use crate::lineage::{Family, Lineage, Registry};
 use crate::{
     cell::Cell,
@@ -8,6 +9,40 @@ use crate::{
 };
 use std::collections::VecDeque;
 
+#[derive(Clone, Copy)]
+struct Costs {
+    costs: [i32; 2],
+    movement: i32,
+    temp_step: usize,
+    threshold: usize,
+}
+impl Costs {
+    const fn at(temp: i32) -> Self {
+        let t = if temp < -15 {
+            -15
+        } else if temp > 15 {
+            15
+        } else {
+            temp
+        };
+        let f = (t + 15) as f64 / 30.;
+        Self {
+            costs: [(f * (-20.) + 50.) as i32, (f * (-45.) + 50.) as i32],
+            movement: (f * (-5.) + 10.) as i32,
+            temp_step: (f * (-30.) + 30.) as usize,
+            threshold: 1 + (f * (-5.) + 5.) as usize,
+        }
+    }
+}
+const COST_TABLE: [Costs; 31] = {
+    let mut arr = [Costs::at(0); 31];
+    let mut i = 0;
+    while i < 31 {
+        arr[i] = Costs::at(i as i32 - 15);
+        i += 1
+    }
+    arr
+};
 pub struct Simulation {
     pub world: World,
     pub env: Environment,
@@ -16,6 +51,7 @@ pub struct Simulation {
     pub auto_temp: bool,
     pub counted_cells: usize,
     pub counted_food: usize,
+    eco: bool,
     social: Option<crate::social::Social>,
     registry: Registry,
     rng: Random,
@@ -45,6 +81,7 @@ impl Simulation {
             auto_temp: true,
             counted_cells: 0,
             counted_food: 0,
+            eco: false,
             social: None,
             registry: Registry::default(),
             rng: Random::new(seed),
@@ -88,6 +125,46 @@ impl Simulation {
     pub fn living_families(&self) -> usize {
         self.registry.active
     }
+    pub fn with_ecology(self) -> Self {
+        let mut s = self.with_social();
+        s.eco = true;
+        s.env.enable_climate(s.world.w, s.world.h, s.cycle);
+        for &id in &s.order {
+            let gene = s.genome(id)[s.len - 1];
+            Self::express(&mut s.cells[id as usize], gene);
+        }
+        s
+    }
+    fn express(c: &mut Cell, gene: u8) {
+        c.diet = Diet::decode(gene);
+        c.predator = c.diet == Diet::Hunter;
+        c.color = c.diet.rgb();
+    }
+    /// Population by specialization in Eco mode.
+    pub fn diets(&self) -> [usize; 6] {
+        let mut counts = [0; 6];
+        for &id in &self.order {
+            counts[self.cell(id).diet as usize] += 1
+        }
+        counts
+    }
+    pub fn instruction(&self, c: &Cell, byte: u8) -> Opcode {
+        if self.eco && byte < 15 {
+            return if c.diet.mobile() && (c.diet != Diet::Omni || byte >= 9) {
+                Opcode::Move
+            } else {
+                Opcode::Photo
+            };
+        }
+        Opcode::instruction(byte, c.predator, self.social.is_some())
+    }
+    pub fn local_temp(&self, p: usize) -> i32 {
+        if self.auto_temp {
+            self.env.temperature(p, self.temp)
+        } else {
+            self.temp
+        }
+    }
     pub fn with_social(mut self) -> Self {
         self.social = Some(crate::social::Social::new(self.world.tiles.len()));
         self
@@ -124,7 +201,7 @@ impl Simulation {
     }
     fn die(&mut self, id: u32, c: Cell, drop_food: bool) {
         let p = c.pos;
-        let tile = if drop_food && self.rng.chance(0.1 + self.env.humidity[p] as f64 / 500.) {
+        let tile = if drop_food && self.rng.chance(0.1 + self.env.moisture(p) as f64 / 500.) {
             self.food += 1;
             self.expires.push_back((self.cycle + 10001, p));
             let g = self.genome(id);
@@ -151,7 +228,7 @@ impl Simulation {
             return false;
         }
         let g = self.genome(id);
-        let special = !c.predator && c.births == 10 && c.gene(g, 2) % 2 == 1;
+        let special = !self.eco && !c.predator && c.births == 10 && c.gene(g, 2) % 2 == 1;
         let color = if special {
             [230, 1, 92]
         } else if c.predator {
@@ -191,9 +268,12 @@ impl Simulation {
         if changed {
             self.registry.slots[child as usize].shift(value)
         }
+        if self.eco {
+            Self::express(&mut self.cells[child as usize], genome[self.len - 1])
+        }
         self.next.push(child);
         c.energy /= 4;
-        if !c.predator {
+        if self.eco || !c.predator {
             c.births += 1
         }
         true
@@ -202,6 +282,10 @@ impl Simulation {
         let q = self.world.target(c.pos, direction, true, false);
         let offset = match self.world.tiles[q] {
             Empty => None,
+            Food(..) if self.eco && matches!(c.diet, Diet::Hunter | Diet::Parasite) => {
+                c.branch(self.genome(id), 42);
+                return;
+            }
             Food(value, _, birth) => {
                 if birth != self.cycle as u32 {
                     self.counted_food -= 1;
@@ -211,10 +295,33 @@ impl Simulation {
                 if self.rng.mutate(&mut self.genes[i..i + self.len], value) {
                     self.registry.slots[id as usize].shift(value)
                 }
-                c.energy += 300;
+                if self.eco {
+                    c.energy += if c.diet == Diet::Scavenger { 380 } else { 210 };
+                    Self::express(c, self.genes[i + self.len - 1]);
+                } else {
+                    c.energy += 300
+                }
                 Some(43)
             }
             Bot(other) => {
+                if self.eco {
+                    if id == other
+                        || c.diet == Diet::Scavenger
+                        || (self.genome(id)[self.len - 1] & 1 == 0
+                            && self.lineage(id).founder == self.lineage(other).founder)
+                    {
+                        c.branch(self.genome(id), 59);
+                        return;
+                    }
+                    if c.diet == Diet::Parasite {
+                        let host = &mut self.cells[other as usize];
+                        let amount = (host.energy - 1).clamp(0, 90);
+                        host.energy -= amount;
+                        c.energy += amount;
+                        c.branch(self.genome(id), if amount > 0 { 24 } else { 42 });
+                        return;
+                    }
+                }
                 let prey = self.cell(other);
                 if prey.predator {
                     c.branch(self.genome(id), 59);
@@ -226,7 +333,11 @@ impl Simulation {
                 }
                 self.registry.retire(other, self.cycle + 1);
                 self.retired.push(other);
-                c.energy += 50;
+                c.energy += if self.eco {
+                    if c.diet == Diet::Hunter { 250 } else { 90 }
+                } else {
+                    50
+                };
                 Some(24)
             }
         };
@@ -241,13 +352,8 @@ impl Simulation {
         if self.auto_temp {
             self.temp = weather(self.cycle)
         }
-        let scale = |a: i32, b: i32| {
-            ((self.temp.clamp(-15, 15) + 15) as f64 / 30. * (b - a) as f64 + a as f64) as i32
-        };
-        let costs = [scale(50, 30), scale(50, 5)];
-        let movement = scale(10, 5);
-        let temp_step = scale(30, 0) as usize;
-        let threshold = 1 + scale(5, 0) as usize;
+        self.env.update(self.cycle);
+        let global = Costs::at(self.temp);
         let day = daylight(self.cycle);
         self.counted_cells = 0;
         // Legacy statistics count only food present at the start and still alive at the end.
@@ -285,7 +391,19 @@ impl Simulation {
                     continue;
                 }
             } else {
-                c.energy -= costs[c.predator as usize];
+                let Costs {
+                    costs,
+                    movement,
+                    temp_step,
+                    threshold,
+                } = if self.eco && self.auto_temp {
+                    COST_TABLE[(self.local_temp(p) + 15) as usize]
+                } else {
+                    global
+                };
+                c.energy -= costs[(c.predator
+                    || (self.eco && matches!(c.diet, Diet::Parasite | Diet::Scavenger)))
+                    as usize];
                 if c.energy <= 0 {
                     self.die(id, c, true);
                     continue;
@@ -296,7 +414,7 @@ impl Simulation {
                 let arg = c.gene(g, 1);
                 let channel = arg % 4;
                 let advance = (c.pc + 2) % self.len;
-                match Opcode::instruction(g[c.pc], c.predator, self.social.is_some()) {
+                match self.instruction(&c, g[c.pc]) {
                     Opcode::Remember => {
                         c.memory = arg as u8;
                         c.pc = advance
@@ -352,7 +470,7 @@ impl Simulation {
                             arg / 4,
                         ) {
                             c.memory = dir as u8;
-                            if c.predator {
+                            if c.predator || (self.eco && c.diet.mobile()) {
                                 c.energy -= movement;
                                 if c.energy <= 0 {
                                     self.die(id, c, true);
@@ -369,10 +487,39 @@ impl Simulation {
                     }
                     Opcode::Photo => {
                         let light = self.env.light(p, y, day);
-                        c.energy += (self.env.rows[y].0 as f64 * (0.35 + light as f64 / 90.)
-                            + self.env.humidity[p] as f64 / 4.
+                        let humidity = self.env.moisture(p);
+                        let mut gain = (self.env.rows[y].0 as f64 * (0.35 + light as f64 / 90.)
+                            + humidity as f64 / 4.
                             - ((neighbors - 3).max(0) * 8) as f64)
                             as i32;
+                        if self.eco {
+                            gain += (humidity - 25) / 2;
+                            if c.diet == Diet::Omni {
+                                gain = gain * 3 / 4
+                            }
+                            if c.diet == Diet::Symbiont {
+                                let partner = (arg..arg + 8).find_map(|d| {
+                                    let q = self.world.target(p, d, false, false);
+                                    if let Bot(other) = self.world.tiles[q]
+                                        && other != id
+                                        && self.cell(other).energy > 0
+                                        && self.cell(other).energy < 1000
+                                    {
+                                        Some(other)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(other) = partner {
+                                    let bonus = gain.max(0) / 3;
+                                    self.cells[other as usize].energy += bonus;
+                                    gain += bonus;
+                                } else {
+                                    gain = gain * 2 / 3
+                                }
+                            }
+                        }
+                        c.energy += gain;
                         c.energy = c.energy.min(1100);
                         c.pc = (c.pc + 1) % self.len;
                     }
@@ -583,5 +730,83 @@ mod social_tests {
         s.step();
         assert_eq!(s.cell(0).pos.abs_diff(target), 1);
         assert_eq!(s.social().unwrap().events.pursuits, 1);
+    }
+}
+
+#[cfg(test)]
+mod eco_tests {
+    use super::*;
+    fn pair(gene: u8) -> Simulation {
+        let mut s = Simulation::new(2, 1, 2, 8, 42);
+        s.genes.fill(0);
+        s.genes[1] = 2;
+        s.genes[7] = gene;
+        s.genes[10] = 1;
+        s.with_ecology()
+    }
+    #[test]
+    fn feeding_interactions() {
+        for (gene, delta, removed) in [
+            (33, 250, true),
+            (41, 0, false),
+            (47, 90, false),
+            (59, 90, true),
+        ] {
+            let mut s = pair(gene);
+            let mut c = s.cells[0];
+            s.hunt(0, &mut c, 2);
+            assert_eq!(c.energy, 500 + delta);
+            assert_eq!(s.registry.active == 1, removed);
+            if gene == 47 {
+                assert_eq!(s.cell(1).energy, 410)
+            }
+        }
+    }
+    #[test]
+    fn kin_preference_is_heritable() {
+        for gene in [46, 47] {
+            let mut s = pair(gene);
+            s.registry.slots[1].founder = 0;
+            let mut c = s.cells[0];
+            s.hunt(0, &mut c, 2);
+            assert_eq!(c.energy, if gene == 46 { 500 } else { 590 });
+        }
+    }
+    #[test]
+    fn food_and_live_prey_are_distinct() {
+        for (gene, delta) in [(33, 0), (40, 380), (47, 0), (59, 210)] {
+            let mut s = pair(gene);
+            s.world.set(s.cells[1].pos, Food(4, 8, 0));
+            s.food = 1;
+            let mut c = s.cells[0];
+            s.hunt(0, &mut c, 2);
+            assert_eq!(c.energy, 500 + delta);
+            assert_eq!(s.food(), usize::from(delta == 0));
+            assert_eq!(c.diet, Diet::decode(s.genome(0)[7]));
+        }
+    }
+    #[test]
+    fn symbiosis_helps_both_and_omni_switches() {
+        let mut a = pair(0);
+        let mut b = pair(52);
+        a.step();
+        b.step();
+        for i in 0..2 {
+            assert!(b.cell(i).energy > a.cell(i).energy)
+        }
+        let s = pair(58);
+        assert_eq!(s.instruction(s.cell(0), 8), Opcode::Photo);
+        assert_eq!(s.instruction(s.cell(0), 9), Opcode::Move);
+    }
+    #[test]
+    fn no_forced_eleventh_hunter() {
+        let mut s = Simulation::new(3, 3, 1, 64, 42);
+        s.genes.fill(1);
+        let mut s = s.with_ecology();
+        s.cells[0].births = 10;
+        s.cells[0].energy = 1050;
+        s.step();
+        assert_eq!(s.cell(1).diet, Diet::Photo);
+        assert!(!s.cell(1).predator);
     }
 }

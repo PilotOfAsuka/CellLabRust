@@ -1,9 +1,16 @@
 use celllab::Simulation;
 #[cfg(feature = "gui")]
 mod renderer;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Classic,
+    Social,
+    Eco,
+}
+
 #[derive(Clone, Copy)]
 struct Config {
-    social: bool,
+    mode: Mode,
     width: usize,
     height: usize,
     cells: usize,
@@ -15,7 +22,9 @@ struct Config {
 impl Config {
     fn create(self) -> Simulation {
         let mut s = Simulation::new(self.width, self.height, self.cells, self.genes, self.seed);
-        if self.social {
+        if self.mode == Mode::Eco {
+            s = s.with_ecology()
+        } else if self.mode == Mode::Social {
             s = s.with_social()
         }
         if let Some(t) = self.temperature {
@@ -27,7 +36,7 @@ impl Config {
 }
 fn main() {
     let mut c = Config {
-        social: true,
+        mode: Mode::Eco,
         width: 160,
         height: 160,
         cells: 1000,
@@ -39,7 +48,7 @@ fn main() {
     let mut gui = false;
     let mut ambient = false;
     let mut args = std::env::args().skip(1);
-    let usage = "celllab [--gui | --ambient] [--classic | --social] [--width N] [--height N] [--cells N] [--genes N >= 8] [--seed U32] [--steps N] [--temp -15..15]";
+    let usage = "celllab [--gui | --ambient] [--classic | --social | --eco] [--width N] [--height N] [--cells N] [--genes N >= 8] [--seed U32] [--steps N] [--temp -15..15]";
     let fail = || -> ! {
         eprintln!("Invalid argument. {usage}");
         std::process::exit(2)
@@ -53,8 +62,9 @@ fn main() {
             };
         }
         match k.as_str() {
-            "--classic" => c.social = false,
-            "--social" => c.social = true,
+            "--classic" => c.mode = Mode::Classic,
+            "--social" => c.mode = Mode::Social,
+            "--eco" => c.mode = Mode::Eco,
             "--gui" => gui = true,
             "--ambient" => ambient = true,
             "--width" => c.width = value!(),
@@ -107,6 +117,13 @@ fn main() {
         s.living_families(),
         c.steps as f64 / elapsed
     );
+    if c.mode == Mode::Eco {
+        let counts = s.diets();
+        for diet in celllab::ecology::Diet::ALL {
+            print!("{}={} ", diet.name(), counts[diet as usize])
+        }
+        println!()
+    }
     if let Some(net) = s.social() {
         println!("Social {:?}", net.events)
     }

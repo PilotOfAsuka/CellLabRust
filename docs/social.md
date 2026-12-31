@@ -1,6 +1,6 @@
 # Social · правила эксперимента
 
-Запуск приложения по умолчанию включает Social. Для воспроизведения старых миров передайте `--classic`. В библиотеке `Simulation::new(...)` сохраняет Classic, а `Simulation::new(...).with_social()` создаёт Social. Бенчмарк step и примеры atlas и diversity по-прежнему измеряют Classic.
+Флаг `--social` включает правила версии 0.5. Для воспроизведения старых миров передайте `--classic`. В библиотеке `Simulation::new(...)` сохраняет Classic, а `Simulation::new(...).with_social()` создаёт Social. Бенчмарк step и примеры atlas и diversity по-прежнему измеряют Classic.
 
 ## Что видит клетка
 

@@ -1,6 +1,7 @@
 use crate::mutation::Random;
 use rayon::prelude::*;
 pub struct Environment {
+    climate: Option<crate::ecology::Climate>,
     pub humidity: Vec<u8>,
     pub signal: Vec<u8>,
     active: Vec<usize>,
@@ -31,6 +32,7 @@ impl Environment {
             }
         });
         Self {
+            climate: None,
             humidity,
             signal: vec![0; w * h],
             active: vec![],
@@ -44,8 +46,32 @@ impl Environment {
                 .collect(),
         }
     }
+    pub(crate) fn enable_climate(&mut self, w: usize, h: usize, t: u64) {
+        let mut climate = crate::ecology::Climate::new(w, h);
+        climate.update(t);
+        self.climate = Some(climate);
+    }
+    pub(crate) fn update(&mut self, t: u64) {
+        if t.is_multiple_of(32)
+            && let Some(c) = self.climate.as_mut()
+        {
+            c.update(t)
+        }
+    }
+    pub fn front(&self, p: usize) -> i32 {
+        self.climate.as_ref().map_or(0, |c| c.front(p))
+    }
+    pub fn moisture(&self, p: usize) -> i32 {
+        (self.humidity[p] as i32 + self.front(p)).clamp(0, 100)
+    }
+    pub fn temperature(&self, p: usize, base: i32) -> i32 {
+        (base - self.front(p) / 5).clamp(-15, 15)
+    }
     pub fn light(&self, p: usize, y: usize, day: f64) -> i32 {
-        (self.rows[y].1 * day - self.humidity[p] as f64 * 0.22).clamp(5., 100.) as i32
+        let front = self.front(p);
+        let humidity = (self.humidity[p] as i32 + front).clamp(0, 100);
+        (self.rows[y].1 * day - humidity as f64 * 0.22 - front.max(0) as f64 * 0.55).clamp(5., 100.)
+            as i32
     }
     pub fn mark(&mut self, p: usize) -> u8 {
         let old = self.signal[p];

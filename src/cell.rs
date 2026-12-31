@@ -1,5 +1,6 @@
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Cell {
+    pub diet: crate::ecology::Diet,
     pub memory: u8,
     pub sleep: u8,
     pub last_pc: usize,

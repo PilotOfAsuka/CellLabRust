@@ -1,4 +1,5 @@
 use super::Config;
+use super::Mode;
 use celllab::{Simulation, environment::daylight, world::Tile};
 use macroquad::prelude::*;
 pub fn run(c: Config, ambient: bool) {
@@ -16,7 +17,7 @@ fn mix(a: [u8; 3], b: [u8; 3], k: f64) -> [u8; 3] {
     std::array::from_fn(|i| (a[i] as f64 * (1. - k) + b[i] as f64 * k) as u8)
 }
 fn pixel(s: &Simulation, p: usize, day: f64) -> Color {
-    let h = s.env.humidity[p] as f64;
+    let h = s.env.moisture(p) as f64;
     let sig = s.env.signal[p] as f64;
     let object = s.world.tiles[p] != Tile::Empty;
     let mut a = match s.world.tiles[p] {
@@ -43,7 +44,7 @@ fn pixel(s: &Simulation, p: usize, day: f64) -> Color {
     Color::from_rgba(a[0], a[1], a[2], 255)
 }
 async fn view(mut c: Config, mut ambient: bool) {
-    let mut families = true;
+    let mut families = c.mode != Mode::Eco;
     let mut selected = None;
     let mut probe = None;
     let mut layer = 0usize;
@@ -72,11 +73,23 @@ async fn view(mut c: Config, mut ambient: bool) {
             set_fullscreen(ambient);
             show_mouse(!ambient);
         }
-        if is_key_pressed(KeyCode::V) && c.social {
-            layer = (layer + 1) % 5
+        if is_key_pressed(KeyCode::V) && c.mode != Mode::Classic {
+            layer = if layer >= 4 { 0 } else { layer + 1 }
+        }
+        if is_key_pressed(KeyCode::B) && c.mode == Mode::Eco {
+            layer = match layer {
+                5 => 6,
+                6 => 7,
+                7 => 0,
+                _ => 5,
+            }
         }
         if !ambient && is_key_pressed(KeyCode::M) {
-            pending.social = !pending.social
+            pending.mode = match pending.mode {
+                Mode::Eco => Mode::Social,
+                Mode::Social => Mode::Classic,
+                Mode::Classic => Mode::Eco,
+            }
         }
         if is_key_pressed(KeyCode::C) {
             families = !families
@@ -125,6 +138,9 @@ async fn view(mut c: Config, mut ambient: bool) {
             }
         }
         if is_key_pressed(KeyCode::R) {
+            if c.mode != pending.mode {
+                families = pending.mode != Mode::Eco
+            }
             c = pending;
             zoom = 1.;
             pan = Vec2::ZERO;
@@ -214,7 +230,7 @@ async fn view(mut c: Config, mut ambient: bool) {
                         color = Color::new(color.r * 0.24, color.g * 0.24, color.b * 0.24, 1.);
                     }
                 }
-                color = overlay(&s, p, color, layer);
+                color = overlay(&s, p, color, layer, day);
                 draw_rectangle(v.x, v.y, scale.ceil(), scale.ceil(), color);
                 if families
                     && scale >= 4.
@@ -226,14 +242,16 @@ async fn view(mut c: Config, mut ambient: bool) {
         }
         let x = area.x + 24.;
         draw_rectangle(area.x, 0., 320., area.y, Color::from_hex(0x102226));
-        let unit = (area.y / 800.).min(1.);
+        let unit = (area.y / 865.).min(1.);
         let mut y = 45. * unit;
         let mut row = |text: &str, size: f32, col: Color| {
             draw_text(text, x, y, size * unit, col);
             y += (size + 6.) * unit;
         };
         row(
-            if c.social {
+            if c.mode == Mode::Eco {
+                "CELL LAB / ECO"
+            } else if c.mode == Mode::Social {
                 "CELL LAB / SOCIAL"
             } else {
                 "CELL LAB / CLASSIC"
@@ -316,16 +334,17 @@ async fn view(mut c: Config, mut ambient: bool) {
             if families {
                 "C   Lineage colors"
             } else {
-                "C   Classic colors"
+                if c.mode == Mode::Eco {
+                    "C   Diet colors"
+                } else {
+                    "C   Classic colors"
+                }
             },
             20.,
             accent,
         );
         row(
-            &format!(
-                "M / R    Start {}",
-                if pending.social { "Social" } else { "Classic" }
-            ),
+            &format!("M / R    Start {}", format_args!("{:?}", pending.mode)),
             18.,
             accent,
         );
@@ -338,33 +357,59 @@ async fn view(mut c: Config, mut ambient: bool) {
                         "Signal 1 / cyan",
                         "Signal 2 / rose",
                         "Signal 3 / gold",
-                        "Signal 4 / violet"
+                        "Signal 4 / violet",
+                        "Moisture",
+                        "Temperature",
+                        "Light"
                     ][layer]
                 ),
                 18.,
                 accent,
             );
-            let e = &net.events;
-            row(
-                &format!("Sent {}  Read {}", e.emissions, e.detections),
-                17.,
-                WHITE,
-            );
-            row(
-                &format!("Gifts {}  Hunts {}", e.transfers, e.pursuits),
-                17.,
-                WHITE,
-            );
+            if c.mode == Mode::Eco {
+                row("B   Weather maps", 17., accent);
+                if probe.is_none() {
+                    let counts = s.diets();
+                    for pair in celllab::ecology::Diet::ALL.chunks(2) {
+                        let label = |d: celllab::ecology::Diet| {
+                            format!("{} {}", d.name(), counts[d as usize])
+                        };
+                        row(
+                            &format!("{}   {}", label(pair[0]), label(pair[1])),
+                            16.,
+                            WHITE,
+                        );
+                    }
+                }
+            } else {
+                let e = &net.events;
+                row(
+                    &format!("Sent {}  Read {}", e.emissions, e.detections),
+                    17.,
+                    WHITE,
+                );
+                row(
+                    &format!("Gifts {}  Hunts {}", e.transfers, e.pursuits),
+                    17.,
+                    WHITE,
+                );
+            }
         }
         if let Some((id, born)) = probe {
             let cell = s.cell(id);
             if s.world.tiles[cell.pos] == Tile::Bot(id) && s.cycle - cell.age == born {
                 let g = s.genome(id);
-                let op = celllab::genome::Opcode::instruction(g[cell.pc], cell.predator, c.social);
+                let op = s.instruction(cell, g[cell.pc]);
                 row(
                     &format!(
                         "{}  /  Gen {}",
-                        if cell.predator { "Predator" } else { "Plant" },
+                        if c.mode == Mode::Eco {
+                            cell.diet.name()
+                        } else if cell.predator {
+                            "Predator"
+                        } else {
+                            "Plant"
+                        },
                         s.lineage(id).generation
                     ),
                     20.,
@@ -390,6 +435,19 @@ async fn view(mut c: Config, mut ambient: bool) {
                     18.,
                     WHITE,
                 );
+                if c.mode == Mode::Eco {
+                    row(
+                        &format!(
+                            "T {:+}  Wet {}  Sun {}",
+                            s.local_temp(cell.pos),
+                            s.env.moisture(cell.pos),
+                            s.env.light(cell.pos, cell.pos / c.width, day)
+                        ),
+                        17.,
+                        accent,
+                    );
+                    row(&format!("Diet gene {}", g[g.len() - 1]), 17., WHITE);
+                }
                 if let Some(net) = s.social() {
                     row(&format!("Field {:?}", net.signals(cell.pos)), 17., WHITE)
                 }
@@ -442,9 +500,40 @@ async fn view(mut c: Config, mut ambient: bool) {
         next_frame().await
     }
 }
-fn overlay(s: &Simulation, p: usize, base: Color, layer: usize) -> Color {
+fn overlay(s: &Simulation, p: usize, base: Color, layer: usize, day: f64) -> Color {
     if layer == 0 {
         return base;
+    }
+    if layer >= 5 {
+        let (a, b, k) = match layer {
+            5 => (
+                [49, 27, 20],
+                [30, 188, 229],
+                s.env.moisture(p) as f64 / 100.,
+            ),
+            6 => (
+                [36, 91, 216],
+                [244, 77, 31],
+                (s.local_temp(p) + 15) as f64 / 30.,
+            ),
+            _ => (
+                [10, 16, 44],
+                [255, 217, 107],
+                s.env.light(p, p / s.world.w, day) as f64 / 100.,
+            ),
+        };
+        let [r, g, b] = mix(a, b, k);
+        let color = Color::from_rgba(r, g, b, 255);
+        return if matches!(s.world.tiles[p], Tile::Bot(_)) {
+            Color::new(
+                color.r * 0.5 + base.r * 0.5,
+                color.g * 0.5 + base.g * 0.5,
+                color.b * 0.5 + base.b * 0.5,
+                1.,
+            )
+        } else {
+            color
+        };
     }
     let v = s.social().unwrap().signals(p)[layer - 1];
     let tint = Color::from_hex([0x27eaff, 0xff498b, 0xffcc41, 0xaa75ff][layer - 1]);
@@ -480,7 +569,7 @@ fn draw_ambient(
             v.y,
             size.x.ceil(),
             size.y.ceil(),
-            overlay(s, p, color, layer),
+            overlay(s, p, color, layer, day),
         );
     }
     for &id in s.ids() {
@@ -488,7 +577,7 @@ fn draw_ambient(
         let v = (vec2((c.pos % w) as f32, (c.pos / w) as f32) + 0.5) * size;
         let l = s.lineage(id);
         let [r, g, b] = if families { l.rgb() } else { c.color };
-        let mut col = overlay(s, c.pos, Color::from_rgba(r, g, b, 255), layer);
+        let mut col = overlay(s, c.pos, Color::from_rgba(r, g, b, 255), layer, day);
         let intensity = if selected.is_some_and(|f| l.founder != f) {
             0.16
         } else if c.sleep > 0 {
