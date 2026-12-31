@@ -1,3 +1,4 @@
+use crate::lineage::{Family, Lineage, Registry};
 use crate::{
     cell::Cell,
     environment::{Environment, daylight, weather},
@@ -15,6 +16,7 @@ pub struct Simulation {
     pub auto_temp: bool,
     pub counted_cells: usize,
     pub counted_food: usize,
+    registry: Registry,
     rng: Random,
     cells: Vec<Cell>,
     genes: Vec<u8>,
@@ -42,6 +44,7 @@ impl Simulation {
             auto_temp: true,
             counted_cells: 0,
             counted_food: 0,
+            registry: Registry::default(),
             rng: Random::new(seed),
             cells: vec![],
             genes: vec![],
@@ -69,9 +72,19 @@ impl Simulation {
             for _ in 0..len {
                 s.genes.push(s.rng.below(64) as u8)
             }
+            s.registry.root(id);
             s.order.push(id);
         }
         s
+    }
+    pub fn lineage(&self, id: u32) -> Lineage {
+        self.registry.slots[id as usize]
+    }
+    pub fn families(&self) -> &[Family] {
+        &self.registry.families
+    }
+    pub fn living_families(&self) -> usize {
+        self.registry.active
     }
     pub fn population(&self) -> usize {
         self.order.len()
@@ -111,6 +124,7 @@ impl Simulation {
             Empty
         };
         self.world.set(p, tile);
+        self.registry.retire(id, self.cycle + 1);
         self.retired.push(id);
     }
     fn reproduce(&mut self, id: u32, c: &mut Cell) -> bool {
@@ -156,7 +170,10 @@ impl Simulation {
             self.genes.copy_within(i..i + self.len, j)
         }
         let value = self.rng.below(64) as u8;
-        self.rng.mutate(&mut self.genes[j..j + self.len], value);
+        self.registry.birth(id, child);
+        if self.rng.mutate(&mut self.genes[j..j + self.len], value) {
+            self.registry.slots[child as usize].shift(value)
+        }
         self.next.push(child);
         c.energy /= 4;
         if !c.predator {
@@ -176,7 +193,9 @@ impl Simulation {
                 }
                 self.food -= 1;
                 let i = id as usize * self.len;
-                self.rng.mutate(&mut self.genes[i..i + self.len], value);
+                if self.rng.mutate(&mut self.genes[i..i + self.len], value) {
+                    self.registry.slots[id as usize].shift(value)
+                }
                 c.energy += 300;
                 Some(43)
             }
@@ -190,6 +209,7 @@ impl Simulation {
                     c.branch(self.genome(id), 42);
                     return;
                 }
+                self.registry.retire(other, self.cycle + 1);
                 self.retired.push(other);
                 c.energy += 50;
                 Some(24)

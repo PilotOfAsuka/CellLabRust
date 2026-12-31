@@ -32,8 +32,9 @@ fn main() {
         temperature: None,
     };
     let mut gui = false;
+    let mut ambient = false;
     let mut args = std::env::args().skip(1);
-    let usage = "celllab [--gui] [--width N] [--height N] [--cells N] [--genes N >= 8] [--seed U32] [--steps N] [--temp -15..15]";
+    let usage = "celllab [--gui | --ambient] [--width N] [--height N] [--cells N] [--genes N >= 8] [--seed U32] [--steps N] [--temp -15..15]";
     let fail = || -> ! {
         eprintln!("Invalid argument. {usage}");
         std::process::exit(2)
@@ -48,6 +49,7 @@ fn main() {
         }
         match k.as_str() {
             "--gui" => gui = true,
+            "--ambient" => ambient = true,
             "--width" => c.width = value!(),
             "--height" => c.height = value!(),
             "--cells" => c.cells = value!(),
@@ -71,10 +73,10 @@ fn main() {
     {
         fail()
     }
-    if gui {
+    if gui || ambient {
         #[cfg(feature = "gui")]
         {
-            renderer::run(c);
+            renderer::run(c, ambient);
             return;
         }
         #[cfg(not(feature = "gui"))]
@@ -90,11 +92,12 @@ fn main() {
     }
     let elapsed = time.elapsed().as_secs_f64();
     println!(
-        "steps={} cells={} predators={} food={} seconds={elapsed:.6} steps/s={:.0}",
+        "steps={} cells={} predators={} food={} families={} seconds={elapsed:.6} steps/s={:.0}",
         s.cycle,
         s.population(),
         s.ids().iter().filter(|&&id| s.cell(id).predator).count(),
         s.food(),
+        s.living_families(),
         c.steps as f64 / elapsed
     );
 }

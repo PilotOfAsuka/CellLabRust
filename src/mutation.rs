@@ -59,10 +59,13 @@ impl Random {
         let bits = ((self.word() as u64 >> 5) << 26) | (self.word() as u64 >> 6);
         (bits as f64) < p * 9007199254740992.
     }
-    pub fn mutate(&mut self, g: &mut [u8], value: u8) {
+    pub fn mutate(&mut self, g: &mut [u8], value: u8) -> bool {
         let i = self.below(g.len());
-        if self.chance(0.1) {
-            g[i] = value
+        if self.chance(0.1) && g[i] != value {
+            g[i] = value;
+            true
+        } else {
+            false
         }
     }
 }
