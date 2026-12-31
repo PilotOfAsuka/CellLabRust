@@ -3,6 +3,7 @@ use celllab::Simulation;
 mod renderer;
 #[derive(Clone, Copy)]
 struct Config {
+    social: bool,
     width: usize,
     height: usize,
     cells: usize,
@@ -14,6 +15,9 @@ struct Config {
 impl Config {
     fn create(self) -> Simulation {
         let mut s = Simulation::new(self.width, self.height, self.cells, self.genes, self.seed);
+        if self.social {
+            s = s.with_social()
+        }
         if let Some(t) = self.temperature {
             s.auto_temp = false;
             s.temp = t
@@ -23,6 +27,7 @@ impl Config {
 }
 fn main() {
     let mut c = Config {
+        social: true,
         width: 160,
         height: 160,
         cells: 1000,
@@ -34,7 +39,7 @@ fn main() {
     let mut gui = false;
     let mut ambient = false;
     let mut args = std::env::args().skip(1);
-    let usage = "celllab [--gui | --ambient] [--width N] [--height N] [--cells N] [--genes N >= 8] [--seed U32] [--steps N] [--temp -15..15]";
+    let usage = "celllab [--gui | --ambient] [--classic | --social] [--width N] [--height N] [--cells N] [--genes N >= 8] [--seed U32] [--steps N] [--temp -15..15]";
     let fail = || -> ! {
         eprintln!("Invalid argument. {usage}");
         std::process::exit(2)
@@ -48,6 +53,8 @@ fn main() {
             };
         }
         match k.as_str() {
+            "--classic" => c.social = false,
+            "--social" => c.social = true,
             "--gui" => gui = true,
             "--ambient" => ambient = true,
             "--width" => c.width = value!(),
@@ -100,4 +107,7 @@ fn main() {
         s.living_families(),
         c.steps as f64 / elapsed
     );
+    if let Some(net) = s.social() {
+        println!("Social {:?}", net.events)
+    }
 }

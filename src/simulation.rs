@@ -16,6 +16,7 @@ pub struct Simulation {
     pub auto_temp: bool,
     pub counted_cells: usize,
     pub counted_food: usize,
+    social: Option<crate::social::Social>,
     registry: Registry,
     rng: Random,
     cells: Vec<Cell>,
@@ -44,6 +45,7 @@ impl Simulation {
             auto_temp: true,
             counted_cells: 0,
             counted_food: 0,
+            social: None,
             registry: Registry::default(),
             rng: Random::new(seed),
             cells: vec![],
@@ -85,6 +87,13 @@ impl Simulation {
     }
     pub fn living_families(&self) -> usize {
         self.registry.active
+    }
+    pub fn with_social(mut self) -> Self {
+        self.social = Some(crate::social::Social::new(self.world.tiles.len()));
+        self
+    }
+    pub fn social(&self) -> Option<&crate::social::Social> {
+        self.social.as_ref()
     }
     pub fn population(&self) -> usize {
         self.order.len()
@@ -171,7 +180,15 @@ impl Simulation {
         }
         let value = self.rng.below(64) as u8;
         self.registry.birth(id, child);
-        if self.rng.mutate(&mut self.genes[j..j + self.len], value) {
+        let genome = &mut self.genes[j..j + self.len];
+        let changed = if let Some(net) = &mut self.social {
+            let (changed, copied) = self.rng.offspring(genome, value);
+            net.events.copies += copied as u64;
+            changed
+        } else {
+            self.rng.mutate(genome, value)
+        };
+        if changed {
             self.registry.slots[child as usize].shift(value)
         }
         self.next.push(child);
@@ -181,10 +198,8 @@ impl Simulation {
         }
         true
     }
-    fn hunt(&mut self, id: u32, c: &mut Cell) {
-        let q = self
-            .world
-            .target(c.pos, c.gene(self.genome(id), 1), true, false);
+    fn hunt(&mut self, id: u32, c: &mut Cell, direction: usize) {
+        let q = self.world.target(c.pos, direction, true, false);
         let offset = match self.world.tiles[q] {
             Empty => None,
             Food(value, _, birth) => {
@@ -245,6 +260,19 @@ impl Simulation {
                 continue;
             }
             let neighbors = self.world.neighbors[p] as i32;
+            if c.sleep > 0 {
+                c.sleep -= 1;
+                c.energy -= 2 + (neighbors - 4).max(0) * 4;
+                if c.energy <= 0 {
+                    self.die(id, c, true);
+                    continue;
+                }
+                c.age += 1;
+                self.cells[id as usize] = c;
+                self.next.push(id);
+                self.counted_cells += 1;
+                continue;
+            }
             if c.energy > 0 {
                 c.energy -= (neighbors - 4).max(0) * 4;
                 let signal = self.env.mark(p);
@@ -264,7 +292,81 @@ impl Simulation {
                 }
                 let y = p / self.world.w;
                 let g = self.genome(id);
-                match Opcode::decode(g[c.pc], c.predator) {
+                c.last_pc = c.pc;
+                let arg = c.gene(g, 1);
+                let channel = arg % 4;
+                let advance = (c.pc + 2) % self.len;
+                match Opcode::instruction(g[c.pc], c.predator, self.social.is_some()) {
+                    Opcode::Remember => {
+                        c.memory = arg as u8;
+                        c.pc = advance
+                    }
+                    Opcode::Recall => c.branch(g, if c.memory as usize >= arg { 2 } else { 3 }),
+                    Opcode::Sleep => {
+                        c.sleep = 1 + arg as u8 % 16;
+                        c.pc = advance;
+                        self.social.as_mut().unwrap().events.sleeps += 1
+                    }
+                    Opcode::Emit => {
+                        self.social.as_mut().unwrap().emit(&self.world, p, channel);
+                        c.pc = advance
+                    }
+                    Opcode::Sense => {
+                        let value = self.social.as_ref().unwrap().signals(p)[channel];
+                        c.memory = value / 4;
+                        let hit = value > 0 && c.memory as usize >= arg / 4;
+                        c.branch(g, if hit { 2 } else { 3 });
+                        self.social.as_mut().unwrap().events.detections += hit as u64;
+                    }
+                    Opcode::Share => {
+                        let mut weakest = None;
+                        let mut min = c.energy - 1;
+                        for d in arg..arg + 8 {
+                            let q = self.world.target(p, d, false, false);
+                            if let Bot(other) = self.world.tiles[q]
+                                && other != id
+                                && self.lineage(other).founder == self.lineage(id).founder
+                            {
+                                let e = self.cell(other).energy;
+                                if e > 0 && e < min {
+                                    min = e;
+                                    weakest = Some(other)
+                                }
+                            }
+                        }
+                        if let Some(other) = weakest {
+                            let amount = ((c.energy - min) / 2).min(64);
+                            self.cells[other as usize].energy += amount;
+                            c.energy -= amount;
+                            let events = &mut self.social.as_mut().unwrap().events;
+                            events.transfers += 1;
+                            events.donated += amount as u64;
+                        }
+                        c.pc = advance
+                    }
+                    Opcode::Track => {
+                        if let Some(dir) = self.social.as_ref().unwrap().strongest(
+                            &self.world,
+                            p,
+                            channel,
+                            arg / 4,
+                        ) {
+                            c.memory = dir as u8;
+                            if c.predator {
+                                c.energy -= movement;
+                                if c.energy <= 0 {
+                                    self.die(id, c, true);
+                                    continue;
+                                }
+                                self.social.as_mut().unwrap().events.pursuits += 1;
+                                self.hunt(id, &mut c, dir)
+                            } else {
+                                c.branch(g, 2)
+                            }
+                        } else {
+                            c.branch(g, 3)
+                        }
+                    }
                     Opcode::Photo => {
                         let light = self.env.light(p, y, day);
                         c.energy += (self.env.rows[y].0 as f64 * (0.35 + light as f64 / 90.)
@@ -303,7 +405,7 @@ impl Simulation {
                             self.die(id, c, true);
                             continue;
                         }
-                        self.hunt(id, &mut c)
+                        self.hunt(id, &mut c, arg)
                     }
                 }
             }
@@ -332,6 +434,9 @@ impl Simulation {
         }
         if self.cycle.is_multiple_of(4) {
             self.env.decay()
+        }
+        if let Some(net) = &mut self.social {
+            net.decay()
         }
         self.cycle += 1;
     }
@@ -403,5 +508,80 @@ mod tests {
         assert_eq!(w.target(0, 7, true, true), 15);
         assert_eq!(w.target(0, 7, true, false), 3);
         assert_eq!(w.target(0, 7, false, false), 0);
+    }
+}
+
+#[cfg(test)]
+mod social_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_message_between_cells() {
+        let mut s = Simulation::new(2, 1, 2, 8, 42).with_social();
+        s.genes[..8].copy_from_slice(&[58, 2, 0, 0, 0, 0, 0, 0]);
+        s.genes[8..].copy_from_slice(&[60, 2, 5, 7, 0, 0, 0, 0]);
+        s.step();
+        assert_eq!((s.cell(1).memory, s.cell(1).pc), (12, 5));
+        let net = s.social().unwrap();
+        assert_eq!(net.signals(s.cell(1).pos), [0, 0, 44, 0]);
+        assert_eq!(net.events.detections, 1);
+        for _ in 0..23 {
+            s.social.as_mut().unwrap().decay()
+        }
+        assert_eq!(s.social().unwrap().signals(s.cell(0).pos), [0; 4]);
+    }
+
+    #[test]
+    fn memory_branch_and_sleep() {
+        let mut s = Simulation::new(1, 1, 1, 8, 42).with_social();
+        s.genes.copy_from_slice(&[55, 30, 56, 25, 4, 1, 57, 1]);
+        s.step();
+        assert_eq!(s.cell(0).memory, 30);
+        s.step();
+        assert_eq!(s.cell(0).pc, 6);
+        s.step();
+        assert_eq!(s.cell(0).sleep, 2);
+        let energy = s.cell(0).energy;
+        s.step();
+        s.step();
+        assert_eq!(
+            (s.cell(0).sleep, s.cell(0).energy, s.cell(0).pc),
+            (0, energy - 4, 0)
+        );
+        s.step();
+        // Legacy trail at 48 redirects the waking cell to photosynthesis at PC 4.
+        assert_eq!((s.cell(0).last_pc, s.cell(0).pc), (4, 5));
+        assert!(s.cell(0).energy > energy - 4);
+    }
+
+    #[test]
+    fn gift_conserves_energy_after_costs_and_requires_kin() {
+        for related in [false, true] {
+            let mut s = Simulation::new(2, 1, 2, 8, 42).with_social();
+            if related {
+                s.registry.slots[1].founder = 0
+            }
+            s.genes.fill(59);
+            s.genes[0] = 62;
+            s.cells[1].energy = 100;
+            s.step();
+            assert_eq!(s.cell(0).energy + s.cell(1).energy, 520);
+            assert_eq!(s.cell(1).energy, if related { 124 } else { 60 });
+            assert_eq!(s.social().unwrap().events.transfers, related as u64)
+        }
+    }
+
+    #[test]
+    fn predator_moves_up_gradient() {
+        let mut s = Simulation::new(5, 1, 1, 8, 42).with_social();
+        let p = s.cells[0].pos;
+        let target = if p <= 2 { p + 2 } else { p - 2 };
+        s.social.as_mut().unwrap().emit(&s.world, target, 0);
+        s.cells[0].predator = true;
+        s.genes[0] = 63;
+        s.genes[1] = 0;
+        s.step();
+        assert_eq!(s.cell(0).pos.abs_diff(target), 1);
+        assert_eq!(s.social().unwrap().events.pursuits, 1);
     }
 }

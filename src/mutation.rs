@@ -69,3 +69,40 @@ impl Random {
         }
     }
 }
+
+// Read the full source first, including for overlapping circular ranges.
+fn copy_run(g: &mut [u8], src: usize, dst: usize, n: usize) -> bool {
+    let mut buf = [0; 6];
+    for i in 0..n {
+        buf[i] = g[(src + i) % g.len()]
+    }
+    let mut changed = false;
+    for (i, &v) in buf[..n].iter().enumerate() {
+        let j = (dst + i) % g.len();
+        changed |= g[j] != v;
+        g[j] = v;
+    }
+    changed
+}
+impl Random {
+    pub fn offspring(&mut self, g: &mut [u8], value: u8) -> (bool, bool) {
+        if !self.chance(0.1) {
+            return (false, false);
+        }
+        let dst = self.below(g.len());
+        if self.chance(0.25) {
+            let changed = copy_run(g, self.below(g.len()), dst, 2 + self.below(5));
+            (changed, changed)
+        } else {
+            let changed = g[dst] != value;
+            g[dst] = value;
+            (changed, false)
+        }
+    }
+}
+#[test]
+fn overlapping_ring_copy() {
+    let mut g = [0, 1, 2, 3, 4, 5, 6, 7];
+    assert!(copy_run(&mut g, 6, 7, 4));
+    assert_eq!(g, [7, 0, 1, 3, 4, 5, 6, 6]);
+}

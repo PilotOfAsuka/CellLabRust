@@ -1,5 +1,8 @@
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Cell {
+    pub memory: u8,
+    pub sleep: u8,
+    pub last_pc: usize,
     pub age: u64,
     pub pos: usize,
     pub pc: usize,

@@ -45,8 +45,8 @@ fn pixel(s: &Simulation, p: usize, day: f64) -> Color {
 async fn view(mut c: Config, mut ambient: bool) {
     let mut families = true;
     let mut selected = None;
-    let mut focus = vec2(0.5, 0.3);
-    let mut timer = 0f32;
+    let mut probe = None;
+    let mut layer = 0usize;
     let mut ticks = 0f32;
     let mut history = std::collections::VecDeque::new();
     if ambient {
@@ -72,10 +72,17 @@ async fn view(mut c: Config, mut ambient: bool) {
             set_fullscreen(ambient);
             show_mouse(!ambient);
         }
+        if is_key_pressed(KeyCode::V) && c.social {
+            layer = (layer + 1) % 5
+        }
+        if !ambient && is_key_pressed(KeyCode::M) {
+            pending.social = !pending.social
+        }
         if is_key_pressed(KeyCode::C) {
             families = !families
         }
         if is_mouse_button_pressed(MouseButton::Right) {
+            probe = None;
             selected = None
         }
         let dt = get_frame_time().min(0.1);
@@ -123,11 +130,11 @@ async fn view(mut c: Config, mut ambient: bool) {
             pan = Vec2::ZERO;
             c.temperature = (!s.auto_temp).then_some(s.temp);
             s = c.create();
+            probe = None;
             selected = None;
             history.clear();
             ticks = 0.;
-            timer = 0.;
-            focus = vec2(0.5, 0.3);
+            layer = 0;
         }
         if is_key_pressed(KeyCode::Home) {
             zoom = 1.;
@@ -142,9 +149,11 @@ async fn view(mut c: Config, mut ambient: bool) {
             (screen_width() - if ambient { 0. } else { 320. }).max(1.),
             screen_height(),
         );
-        let z = (zoom * 1.2f32.powf(mouse_wheel().1.clamp(-1., 1.))).clamp(1., 100.);
-        pan += (mouse - area * 0.5 - pan) * (1. - z / zoom);
-        zoom = z;
+        if !ambient {
+            let z = (zoom * 1.2f32.powf(mouse_wheel().1.clamp(-1., 1.))).clamp(1., 100.);
+            pan += (mouse - area * 0.5 - pan) * (1. - z / zoom);
+            zoom = z;
+        }
         let start = get_time();
         let steps = if paused {
             usize::from(is_key_pressed(KeyCode::N))
@@ -166,47 +175,30 @@ async fn view(mut c: Config, mut ambient: bool) {
         let ms = (get_time() - start) * 1000.;
         clear_background(Color::from_hex(0x091417));
         let dims = vec2(c.width as f32, c.height as f32);
-        let (scale, base) = if ambient {
-            if !paused {
-                timer += dt
-            }
-            let mut center = Vec2::ZERO;
-            let mut n = 0;
-            for &id in s.ids() {
-                if selected.is_some_and(|f| s.lineage(id).founder != f) {
-                    continue;
-                }
-                let p = s.cell(id).pos;
-                center += vec2((p % c.width) as f32 + 0.5, (p / c.width) as f32 + 0.5);
-                n += 1;
-            }
-            if n > 0 && !paused {
-                let target = center / n as f32 / dims
-                    + vec2((timer * 0.12).sin() * 0.16, (timer * 0.17).sin() * 0.06);
-                focus += (target - focus) * (1. - (-dt * 0.55).exp());
-            }
-            let scale =
-                (area.x / dims.x).max(area.y / dims.y) * (1.23 + 0.19 * (timer * 0.11).sin());
-            let base = (area * 0.5 - focus * dims * scale)
-                .max(area - dims * scale)
-                .min(Vec2::ZERO);
-            (scale, base)
-        } else {
-            let scale = (area.x / dims.x).min(area.y / dims.y) * zoom;
-            (scale, (area - dims * scale) * 0.5 + pan)
-        };
+        let day = daylight(s.cycle);
+        if ambient {
+            draw_ambient(&s, area, families, selected, layer, day);
+            next_frame().await;
+            continue;
+        }
+        let scale = (area.x / dims.x).min(area.y / dims.y) * zoom;
+        let base = (area - dims * scale) * 0.5 + pan;
         if !ambient && mouse.x < area.x && is_mouse_button_pressed(MouseButton::Left) {
             let q = (mouse - base) / scale;
             if q.min_element() >= 0. && q.x < dims.x && q.y < dims.y {
+                probe = None;
                 selected = match s.world.tiles[q.y as usize * c.width + q.x as usize] {
-                    Tile::Bot(id) => Some(s.lineage(id).founder),
+                    Tile::Bot(id) => {
+                        probe = Some((id, s.cycle - s.cell(id).age));
+                        Some(s.lineage(id).founder)
+                    }
                     _ => None,
                 }
             }
         }
         let from = (-base / scale).floor().max(Vec2::ZERO);
         let to = ((area - base) / scale).ceil().min(dims);
-        let day = daylight(s.cycle);
+
         for y in from.y as usize..to.y.max(0.) as usize {
             for x in from.x as usize..to.x.max(0.) as usize {
                 let v = base + vec2(x as f32, y as f32) * scale;
@@ -221,17 +213,8 @@ async fn view(mut c: Config, mut ambient: bool) {
                     if selected.is_some_and(|f| line.founder != f) {
                         color = Color::new(color.r * 0.24, color.g * 0.24, color.b * 0.24, 1.);
                     }
-                    if ambient {
-                        draw_rectangle(
-                            v.x,
-                            v.y,
-                            scale.ceil(),
-                            scale.ceil(),
-                            Color::from_hex(0x091417),
-                        );
-                        continue;
-                    }
                 }
+                color = overlay(&s, p, color, layer);
                 draw_rectangle(v.x, v.y, scale.ceil(), scale.ceil(), color);
                 if families
                     && scale >= 4.
@@ -241,39 +224,6 @@ async fn view(mut c: Config, mut ambient: bool) {
                 }
             }
         }
-        if ambient {
-            for &id in s.ids() {
-                let c = s.cell(id);
-                let v = base
-                    + (vec2((c.pos % s.world.w) as f32, (c.pos / s.world.w) as f32) + 0.5) * scale;
-                if v.x < -scale || v.y < -scale || v.x > area.x + scale || v.y > area.y + scale {
-                    continue;
-                }
-                let l = s.lineage(id);
-                let [r, g, b] = if families { l.rgb() } else { c.color };
-                let mut col = Color::from_rgba(r, g, b, 255);
-                let intensity = if selected.is_some_and(|f| l.founder != f) {
-                    0.16
-                } else {
-                    0.8 + day as f32 * 0.2
-                };
-                col.r *= intensity;
-                col.g *= intensity;
-                col.b *= intensity;
-                if scale >= 4. {
-                    for (radius, alpha) in [(1.35, 0.055), (0.78, 0.13), (0.45, 1.)] {
-                        draw_circle(v.x, v.y, scale * radius, Color { a: alpha, ..col });
-                    }
-                    if c.predator {
-                        draw_circle(v.x, v.y, scale * 0.23, BLACK)
-                    }
-                } else {
-                    draw_rectangle(v.x - scale * 0.5, v.y - scale * 0.5, scale, scale, col)
-                }
-            }
-            next_frame().await;
-            continue;
-        }
         let x = area.x + 24.;
         draw_rectangle(area.x, 0., 320., area.y, Color::from_hex(0x102226));
         let unit = (area.y / 800.).min(1.);
@@ -282,7 +232,15 @@ async fn view(mut c: Config, mut ambient: bool) {
             draw_text(text, x, y, size * unit, col);
             y += (size + 6.) * unit;
         };
-        row("CELL LAB   /   02", 30., accent);
+        row(
+            if c.social {
+                "CELL LAB / SOCIAL"
+            } else {
+                "CELL LAB / CLASSIC"
+            },
+            28.,
+            accent,
+        );
         row(
             &format!(
                 "{}    {}x    {} fps",
@@ -363,34 +321,116 @@ async fn view(mut c: Config, mut ambient: bool) {
             20.,
             accent,
         );
-        for label in [
-            "A   Ambient / return",
-            "Click   Focus family",
-            "Right click   Clear",
-            "Space   Pause    N   Step",
-            "Up/down   Speed",
-            "T   Weather   L/R   Temp",
-            "Wheel / drag   Camera",
-            "Home   Reset camera",
-            "R   Apply & restart",
-            "Esc   Return / quit",
-        ] {
-            row(label, 18., WHITE)
-        }
-        row(
-            &format!("1/2  Grid {} x {}", pending.width, pending.height),
-            18.,
-            accent,
-        );
-        row(&format!("3/4  Genes {}", pending.genes), 18., accent);
         row(
             &format!(
-                "5/6  Cells {}",
-                pending.cells.min(pending.width * pending.height)
+                "M / R    Start {}",
+                if pending.social { "Social" } else { "Classic" }
             ),
             18.,
             accent,
         );
+        if let Some(net) = s.social() {
+            row(
+                &format!(
+                    "V   {}",
+                    [
+                        "Normal",
+                        "Signal 1 / cyan",
+                        "Signal 2 / rose",
+                        "Signal 3 / gold",
+                        "Signal 4 / violet"
+                    ][layer]
+                ),
+                18.,
+                accent,
+            );
+            let e = &net.events;
+            row(
+                &format!("Sent {}  Read {}", e.emissions, e.detections),
+                17.,
+                WHITE,
+            );
+            row(
+                &format!("Gifts {}  Hunts {}", e.transfers, e.pursuits),
+                17.,
+                WHITE,
+            );
+        }
+        if let Some((id, born)) = probe {
+            let cell = s.cell(id);
+            if s.world.tiles[cell.pos] == Tile::Bot(id) && s.cycle - cell.age == born {
+                let g = s.genome(id);
+                let op = celllab::genome::Opcode::instruction(g[cell.pc], cell.predator, c.social);
+                row(
+                    &format!(
+                        "{}  /  Gen {}",
+                        if cell.predator { "Predator" } else { "Plant" },
+                        s.lineage(id).generation
+                    ),
+                    20.,
+                    accent,
+                );
+                row(
+                    &format!("Energy {}  Age {}", cell.energy, cell.age),
+                    18.,
+                    WHITE,
+                );
+                row(
+                    &format!("PC {}  {:?}  {}", cell.pc, op, cell.gene(g, 1)),
+                    18.,
+                    WHITE,
+                );
+                row(
+                    &format!("Last PC {}  Sleep {}", cell.last_pc, cell.sleep),
+                    18.,
+                    WHITE,
+                );
+                row(
+                    &format!("Memory {}  Births {}", cell.memory, cell.births),
+                    18.,
+                    WHITE,
+                );
+                if let Some(net) = s.social() {
+                    row(&format!("Field {:?}", net.signals(cell.pos)), 17., WHITE)
+                }
+                let v =
+                    base + vec2((cell.pos % c.width) as f32, (cell.pos / c.width) as f32) * scale;
+                if v.x + scale < area.x {
+                    draw_rectangle_lines(v.x - 2., v.y - 2., scale + 4., scale + 4., 2., WHITE);
+                }
+            } else {
+                row("Cell lost / family tracked", 18., accent)
+            }
+            row("Right click   Clear", 18., WHITE);
+            row("Space   Pause    N   Step", 18., WHITE);
+        } else {
+            for label in [
+                "A   Ambient / return",
+                "Click   Inspect cell",
+                "Space   Pause    N   Step",
+                "Up/down   Speed",
+                "T   Weather   L/R   Temp",
+                "Wheel / drag   Camera",
+                "Home   Reset camera",
+                "R   Apply & restart",
+            ] {
+                row(label, 17., WHITE)
+            }
+            row(
+                &format!("1/2  Grid {} x {}", pending.width, pending.height),
+                17.,
+                accent,
+            );
+            row(&format!("3/4  Genes {}", pending.genes), 17., accent);
+            row(
+                &format!(
+                    "5/6  Cells {}",
+                    pending.cells.min(pending.width * pending.height)
+                ),
+                17.,
+                accent,
+            );
+        }
         row("POPULATION   /   30 ticks", 17., WHITE);
         let max = history.iter().copied().fold(1f32, f32::max);
         for i in 1..history.len() {
@@ -400,5 +440,81 @@ async fn view(mut c: Config, mut ambient: bool) {
             draw_line(a.x, a.y, b.x, b.y, 2., accent);
         }
         next_frame().await
+    }
+}
+fn overlay(s: &Simulation, p: usize, base: Color, layer: usize) -> Color {
+    if layer == 0 {
+        return base;
+    }
+    let v = s.social().unwrap().signals(p)[layer - 1];
+    let tint = Color::from_hex([0x27eaff, 0xff498b, 0xffcc41, 0xaa75ff][layer - 1]);
+    let k = (v as f32 / 96.).sqrt().min(1.);
+    Color::new(
+        base.r * 0.16 + tint.r * k,
+        base.g * 0.16 + tint.g * k,
+        base.b * 0.16 + tint.b * k,
+        1.,
+    )
+}
+
+// Ambient has no camera state. Each axis maps the entire grid to the viewport.
+fn draw_ambient(
+    s: &Simulation,
+    area: Vec2,
+    families: bool,
+    selected: Option<u32>,
+    layer: usize,
+    day: f64,
+) {
+    let w = s.world.w;
+    let size = area / vec2(w as f32, s.world.h as f32);
+    for (p, tile) in s.world.tiles.iter().enumerate() {
+        let v = vec2((p % w) as f32, (p / w) as f32) * size;
+        let color = if matches!(tile, Tile::Bot(_)) {
+            Color::from_hex(0x091417)
+        } else {
+            pixel(s, p, day)
+        };
+        draw_rectangle(
+            v.x,
+            v.y,
+            size.x.ceil(),
+            size.y.ceil(),
+            overlay(s, p, color, layer),
+        );
+    }
+    for &id in s.ids() {
+        let c = s.cell(id);
+        let v = (vec2((c.pos % w) as f32, (c.pos / w) as f32) + 0.5) * size;
+        let l = s.lineage(id);
+        let [r, g, b] = if families { l.rgb() } else { c.color };
+        let mut col = overlay(s, c.pos, Color::from_rgba(r, g, b, 255), layer);
+        let intensity = if selected.is_some_and(|f| l.founder != f) {
+            0.16
+        } else if c.sleep > 0 {
+            0.48
+        } else {
+            0.8 + day as f32 * 0.2
+        };
+        col.r *= intensity;
+        col.g *= intensity;
+        col.b *= intensity;
+        if size.min_element() >= 4. {
+            for (radius, alpha) in [(1.35, 0.055), (0.78, 0.13), (0.45, 1.)] {
+                draw_ellipse(
+                    v.x,
+                    v.y,
+                    size.x * radius,
+                    size.y * radius,
+                    0.,
+                    Color { a: alpha, ..col },
+                );
+            }
+            if c.predator {
+                draw_ellipse(v.x, v.y, size.x * 0.23, size.y * 0.23, 0., BLACK)
+            }
+        } else {
+            draw_rectangle(v.x - size.x * 0.5, v.y - size.y * 0.5, size.x, size.y, col)
+        }
     }
 }

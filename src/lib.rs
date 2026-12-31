@@ -6,3 +6,4 @@ mod simulation;
 pub mod world;
 pub use simulation::Simulation;
 pub mod lineage;
+pub mod social;
